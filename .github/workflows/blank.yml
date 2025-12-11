@@ -1,0 +1,578 @@
+import logging
+import sqlite3
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    filters, ContextTypes, ConversationHandler
+)
+
+# Включите логирование
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# --- КОНСТАНТЫ И НАСТРОЙКИ ---
+TOKEN = "8131063668:AAFJqYBgiBu0OgXldENTo-z8gK6bSpnWYVc" # Ваш токен от BotFather
+
+# Ссылки на каналы/чаты
+CHAT_LINK = "https://t.me/+qQ8rRUWGM7ZhNzgy"
+PROFITS_CHANNEL_LINK = "https://t.me/+CfDPblAltEM5OGEy"
+CORONA_INFO_CHANNEL_LINK = "https://t.me/+QA0PSo158UViM2Rl"
+MANUALS_CHANNEL_LINK = "https://t.me/+CfDPblAltEM5OGEy"
+CONSUMABLES_CHANNEL_LINK = "https://t.me/+qcx5gPgdGl04NjJi"
+
+SUPPORT_USERNAME = "princeslp" # Юзернейм поддержки (без @)
+
+# ID АДМИНИСТРАТОРОВ
+ADMIN_IDS = [8240943892] # Ваш Telegram User ID
+
+DATABASE_NAME = 'corona_team_bot.db' # Имя файла базы данных
+
+# --- СОСТОЯНИЯ ДЛЯ ConversationHandler ---
+# Для подачи заявки
+ASK_Q1, ASK_Q2, CONFIRM_APPLICATION = range(3)
+# Для изменения ника и описания
+CHANGE_NICKNAME, CHANGE_DESCRIPTION = range(3, 5) # Использование другого диапазона, чтобы избежать конфликтов
+
+# --- Функции для работы с базой данных ---
+
+def init_db():
+    """Инициализирует базу данных и создает таблицы."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+
+    # Таблица для пользователей
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            join_date TEXT,
+            telegram_username TEXT,
+            custom_nickname TEXT,
+            status TEXT DEFAULT 'pending', -- 'pending', 'approved', 'rejected'
+            profit_amount REAL DEFAULT 0.0,
+            description TEXT
+        )
+    ''')
+
+    # Таблица для заявок (история заявок, если пользователь подает несколько раз)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS applications (
+            app_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            q1_answer TEXT,
+            q2_answer TEXT,
+            app_date TEXT,
+            status TEXT DEFAULT 'pending', -- 'pending', 'approved', 'rejected'
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
+        )
+    ''')
+
+    conn.commit()
+    conn.close()
+    logger.info("База данных инициализирована.")
+
+def get_user_from_db(user_id: int):
+    """Получает информацию о пользователе из базы данных."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM users WHERE user_id = ?', (user_id,))
+    user_data = cursor.fetchone()
+    conn.close()
+    if user_data:
+        # Преобразуем дату из строки обратно в объект datetime
+        return {
+            'user_id': user_data[0],
+            'join_date': datetime.fromisoformat(user_data[1]),
+            'telegram_username': user_data[2],
+            'custom_nickname': user_data[3],
+            'status': user_data[4],
+            'profit_amount': user_data[5],
+            'description': user_data[6]
+        }
+    return None
+
+def add_new_user_to_db(user_id: int, telegram_username: str):
+    """Добавляет нового пользователя в базу данных со статусом 'pending'."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    join_date = datetime.now().isoformat()
+    cursor.execute(
+        'INSERT INTO users (user_id, join_date, telegram_username, status, profit_amount, description) VALUES (?, ?, ?, ?, ?, ?)',
+        (user_id, join_date, telegram_username, 'pending', 0.0, None)
+    )
+    conn.commit()
+    conn.close()
+    logger.info(f"Пользователь {user_id} добавлен в БД со статусом 'pending'.")
+
+def update_user_status_in_db(user_id: int, new_status: str):
+    """Обновляет статус пользователя в базе данных."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    cursor.execute('UPDATE users SET status = ? WHERE user_id = ?', (new_status, user_id))
+    conn.commit()
+    conn.close()
+    logger.info(f"Статус пользователя {user_id} обновлен на '{new_status}'.")
+
+def update_user_nickname_in_db(user_id: int, new_nickname: str):
+    """Обновляет никнейм пользователя в базе данных."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    cursor.execute('UPDATE users SET custom_nickname = ? WHERE user_id = ?', (new_nickname, user_id))
+    conn.commit()
+    conn.close()
+    logger.info(f"Ник пользователя {user_id} обновлен на '{new_nickname}'.")
+
+def update_user_description_in_db(user_id: int, new_description: str):
+    """Обновляет описание пользователя в базе данных."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    cursor.execute('UPDATE users SET description = ? WHERE user_id = ?', (new_description, user_id))
+    conn.commit()
+    conn.close()
+    logger.info(f"Описание пользователя {user_id} обновлено на '{new_description}'.")
+
+def save_application_to_db(user_id: int, q1_answer: str, q2_answer: str):
+    """Сохраняет новую заявку в таблицу applications."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    app_date = datetime.now().isoformat()
+    cursor.execute(
+        'INSERT INTO applications (user_id, q1_answer, q2_answer, app_date, status) VALUES (?, ?, ?, ?, ?)',   (user_id, q1_answer, q2_answer, app_date, 'pending')
+    )
+    app_id = cursor.lastrowid # Получаем ID только что вставленной заявки
+    conn.commit()
+    conn.close()
+    logger.info(f"Заявка от пользователя {user_id} сохранена с app_id={app_id}.")
+    return app_id
+
+def get_application_from_db(app_id: int):
+    """Получает данные заявки по ее ID."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM applications WHERE app_id = ?', (app_id,))
+    app_data = cursor.fetchone()
+    conn.close()
+    if app_data:
+        return {
+            'app_id': app_data[0],
+            'user_id': app_data[1],
+            'q1_answer': app_data[2],
+            'q2_answer': app_data[3],
+            'app_date': datetime.fromisoformat(app_data[4]),
+            'status': app_data[5]
+        }
+    return None
+
+def update_application_status_in_db(app_id: int, new_status: str):
+    """Обновляет статус заявки в таблице applications."""
+    conn = sqlite3.connect(DATABASE_NAME)
+    cursor = conn.cursor()
+    cursor.execute('UPDATE applications SET status = ? WHERE app_id = ?', (new_status, app_id))
+    conn.commit()
+    conn.close()
+    logger.info(f"Статус заявки {app_id} обновлен на '{new_status}'.")
+
+# --- ОБРАБОТЧИКИ КОМАНД И СОСТОЯНИЙ ---
+
+async def show_main_menu_for_approved_user(update: Update, context: ContextTypes.DEFAULT_TYPE, db_user):
+    """Отображает личный кабинет и основное меню для одобренных пользователей."""
+    user = update.effective_user
+    user_id = user.id
+
+    join_date = db_user['join_date']
+    days_in_bot = (datetime.now() - join_date).days
+
+    display_nickname = db_user['custom_nickname'] if db_user['custom_nickname'] else db_user['telegram_username']
+
+    # --- Аватар пользователя ---
+    avatar_sent = False
+    try:
+        profile_photos = await context.bot.get_user_profile_photos(user_id)
+        if profile_photos.photos and profile_photos.photos[0]:
+            largest_photo = profile_photos.photos[0][-1]
+            if update.message: # Если это сообщение, то отправляем фото
+                await update.message.reply_photo(
+                    photo=largest_photo.file_id,
+                    caption="Твой текущий аватар:"
+                )
+            elif update.callback_query: # Если это callback, то можно отправить новое сообщение
+                 await context.bot.send_photo(
+                    chat_id=user_id,
+                    photo=largest_photo.file_id,
+                    caption="Твой текущий аватар:"
+                )
+            avatar_sent = True
+    except Exception as e:
+        logger.warning(f"Не удалось получить или отправить аватар для {user_id}: {e}")
+
+    # --- Кнопки для личного кабинета / меню ---
+    profile_keyboard = [
+        [InlineKeyboardButton("Изменить ник", callback_data="change_nickname")],
+        [InlineKeyboardButton("Изменить описание", callback_data="change_description")],
+    ]
+    # Добавляем кнопки меню со ссылками
+    profile_keyboard.append([InlineKeyboardButton("💬 Чат", url=CHAT_LINK)])
+    profile_keyboard.append([InlineKeyboardButton("💰 Профиты", url=PROFITS_CHANNEL_LINK)])
+    profile_keyboard.append([InlineKeyboardButton("📚 Corona Info", url=CORONA_INFO_CHANNEL_LINK)])
+    profile_keyboard.append([InlineKeyboardButton("💡 Мануалы", url=MANUALS_CHANNEL_LINK)])
+    profile_keyboard.append([InlineKeyboardButton("⚙️ Расходники", url=CONSUMABLES_CHANNEL_LINK)])
+    profile_keyboard.append([InlineKeyboardButton(f"👨‍💻 Поддержка @{SUPPORT_USERNAME}", url=f"https://t.me/{SUPPORT_USERNAME}")])
+
+    reply_markup = InlineKeyboardMarkup(profile_keyboard)
+
+    message_text = (
+        f"<b>Личный кабинет</b>\n\n"
+        f"Добро пожаловать, {user.mention_html()}!\n"
+        f"Твой ник в боте: <b>{display_nickname}</b>\n"
+        f"В команде с: <b>{join_date.strftime('%d.%m.%Y')}</b> ({days_in_bot} дней)\n"
+        f"Сумма профитов: <b>{db_user['profit_amount']:.2f}$</b>\n"
+        f"Описание: {db_user['description'] if db_user['description'] else '<i>Не установлено</i>'}" +
+        ("\n(Я не смог отобразить твой аватар.)" if not avatar_sent else "")
+    )
+
+    if update.message:
+        await update.message.reply_html(message_text, reply_markup=reply_markup)
+    elif update.callback_query:
+        # Если это callback, то редактируем сообщение, которое вызвало callback
+        # или отправляем новое, если сообщение слишком старое для редактирования
+        try:
+            await update.callback_query.edit_message_text(message_text, reply_markup=reply_markup, parse_mode='HTML')
+        except Exception: # Если сообщение нельзя отредактировать (например, оно слишком старое)
+            await context.bot.send_message(chat_id=user_id, text=message_text, reply_markup=reply_markup, parse_mode='HTML')
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обрабатывает команду /start."""
+    user = update.effective_user
+    user_id = user.id
+
+    db_user = get_user_from_db(user_id)
+
+    if not db_user:
+        # Новый пользователь - добавляем в БД со статусом 'pending'
+        telegram_username = user.username if user.username else user.first_name
+        add_new_user_to_db(user_id, telegram_username)
+
+        keyboard = [[InlineKeyboardButton("Подать заявку", callback_data="apply_start")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await update.message.reply_html(
+            f"Приветствую тебя в <b>Corona Team</b>, {user.mention_html()}!\n"
+            "Чтобы присоединиться, пожалуйста, нажми кнопку ниже и подай заявку.",
+            reply_markup=reply_markup
+        )
+        return
+
+    # Если пользователь уже есть в БД
+    if db_user['status'] == 'pending':
+        keyboard = [[InlineKeyboardButton("Подать заявку", callback_data="apply_start")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_html(
+            f"Привет, {user.mention_html()}!\n"
+            "Твоя заявка на присоединение к команде всё ещё находится на рассмотрении.\n"
+            "Или ты можешь подать заявку снова, если что-то изменилось.",
+            reply_markup=reply_markup
+        )
+        return
+    elif db_user['status'] == 'rejected':
+        keyboard = [[InlineKeyboardButton("Подать заявку снова", callback_data="apply_start")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await update.message.reply_html(
+            f"Привет, {user.mention_html()}!\n"
+            "К сожалению, твоя предыдущая заявка была отклонена.\n"
+            "Ты можешь подать новую заявку, нажав кнопку ниже.",
+            reply_markup=reply_markup
+        )
+        return
+    elif db_user['status'] == 'approved':
+        await show_main_menu_for_approved_user(update, context, db_user)
+        return
+
+# --- ConversationHandler для подачи заявки ---
+
+async def apply_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начинает процесс подачи заявки."""
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("Как давно ты в этой сфере? (Напиши в ответ на это сообщение)")
+
+    context.user_data['applying_user_id'] = update.effective_user.id
+    return ASK_Q1
+
+async def ask_q2(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сохраняет ответ на первый вопрос и задает второй."""
+    answer1 = update.message.text
+    context.user_data['q1_answer'] = answer1
+    await update.message.reply_text("Какой у тебя опыт в данной сфере? (Напиши в ответ)")
+    return ASK_Q2
+
+async def confirm_application_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сохраняет ответ на второй вопрос и просит подтвердить отправку заявки."""
+    answer2 = update.message.text
+    context.user_data['q2_answer'] = answer2
+
+    q1_answer = context.user_data['q1_answer']
+    q2_answer = context.user_data['q2_answer']
+
+    keyboard = [
+        [InlineKeyboardButton("Да, отправить", callback_data="send_application")],
+        [InlineKeyboardButton("Отменить", callback_data="cancel_application")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await update.message.reply_text(
+        f"Твоя заявка:\n"
+        f"1. Как давно в сфере: {q1_answer}\n"
+        f"2. Опыт в сфере: {q2_answer}\n\n"
+        "Отправить заявку администратору?",
+        reply_markup=reply_markup
+    )
+    return CONFIRM_APPLICATION
+
+async def send_application(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отправляет заявку администратору и завершает процесс для пользователя."""
+    query = update.callback_query
+    await query.answer()
+
+    user = query.from_user
+    user_id = user.id
+    q1_answer = context.user_data['q1_answer']
+    q2_answer = context.user_data['q2_answer']
+
+    # Сохраняем заявку в БД
+    app_id = save_application_to_db(user_id, q1_answer, q2_answer)
+    # Обновляем статус пользователя в users на 'pending' (если он был 'rejected')
+    update_user_status_in_db(user_id, 'pending')
+
+    # Уведомляем администраторов
+    for admin_id in ADMIN_IDS:
+        admin_keyboard = [
+            [InlineKeyboardButton("✅ Одобрить", callback_data=f"approve_app_{app_id}")],
+            [InlineKeyboardButton("❌ Отклонить", callback_data=f"reject_app_{app_id}")]
+        ]
+        admin_reply_markup = InlineKeyboardMarkup(admin_keyboard)
+
+        telegram_username = user.username if user.username else user.first_name
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=f"<b>Новая заявка #{app_id} от {telegram_username} ({user.id}):</b>\n\n"
+                    f"1. Как давно в сфере: {q1_answer}\n"
+                    f"2. Опыт в сфере: {q2_answer}",
+                reply_markup=admin_reply_markup,
+                parse_mode='HTML'
+            )
+        except Exception as e:
+            logger.error(f"Не удалось отправить уведомление админу {admin_id} о новой заявке: {e}")
+
+    await query.edit_message_text(
+        "Твоя заявка отправлена на рассмотрение администратору Corona Team. Пожалуйста, ожидай ответа!"
+    )
+    # Очищаем данные заявки из context.user_data
+    context.user_data.pop('q1_answer', None)
+    context.user_data.pop('q2_answer', None)
+    context.user_data.pop('applying_user_id', None)
+    return ConversationHandler.END # Завершаем ConversationHandler
+
+async def cancel_application(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отменяет процесс подачи заявки."""
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("Подача заявки отменена.")
+    # Очищаем данные заявки из context.user_data
+    context.user_data.pop('q1_answer', None)
+    context.user_data.pop('q2_answer', None)
+    context.user_data.pop('applying_user_id', None)
+    return ConversationHandler.END # Завершаем ConversationHandler
+
+# --- ОБРАБОТЧИКИ ДЛЯ АДМИНИСТРАТОРА (Одобрение/Отклонение) ---
+
+async def handle_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обрабатывает нажатия кнопок админом (одобрить/отклонить заявку)."""
+    query = update.callback_query
+    await query.answer()
+
+    if query.from_user.id not in ADMIN_IDS:
+        await query.edit_message_text("У вас нет прав для выполнения этого действия.")
+        return
+
+    action_parts = query.data.split('_')
+    action = action_parts[0]
+    app_id = int(action_parts[2])
+
+    application = get_application_from_db(app_id)
+    if not application:
+        await query.edit_message_text(f"Заявка #{app_id} не найдена в базе данных.")
+        return
+
+    user_id = application['user_id']
+    target_user_info = get_user_from_db(user_id)
+    if not target_user_info:
+        await query.edit_message_text(f"Пользователь с ID {user_id} не найден.")
+        return
+
+    target_username = target_user_info['telegram_username']
+
+    if action == 'approve':
+        update_user_status_in_db(user_id, 'approved')
+        update_application_status_in_db(app_id, 'approved')
+        await query.edit_message_text(f"✅ Заявка #{app_id} от {target_username} одобрена.")
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="Поздравляем! Твоя заявка в Corona Team была <b>одобрена</b>! 🎉\n"
+                     "Теперь тебе доступны все функции бота. Используй команду /start, чтобы открыть свой Личный кабинет.",
+                parse_mode='HTML'
+            )
+        except Exception as e:
+            logger.error(f"Не удалось отправить уведомление пользователю {user_id} об одобрении: {e}")
+        logger.info(f"Админ {query.from_user.id} одобрил заявку {app_id} от {user_id}.")
+    elif action == 'reject':
+        update_user_status_in_db(user_id, 'rejected')
+        update_application_status_in_db(app_id, 'rejected')
+        await query.edit_message_text(f"❌ Заявка #{app_id} от {target_username} отклонена.")
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="К сожалению, твоя заявка в Corona Team была <b>отклонена</b>.\n"
+                     "Ты можешь подать новую заявку, используя /start, если что-то изменилось.",
+                parse_mode='HTML'
+            )
+        except Exception as e:
+            logger.error(f"Не удалось отправить уведомление пользователю {user_id} об отклонении: {e}")
+        logger.info(f"Админ {query.from_user.id} отклонил заявку {app_id} от {user_id}.")
+
+# --- Функции для изменения ника ---
+async def change_nickname_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    db_user = get_user_from_db(user_id)
+
+    if not db_user or db_user['status'] != 'approved':
+        await context.bot.send_message(chat_id=user_id, text="Эта функция доступна только одобренным участникам команды.")
+        return ConversationHandler.END
+
+    await context.bot.send_message(chat_id=user_id, text="Отлично! Отправь мне свой новый ник, который будет отображаться в боте. Чтобы отменить, нажми /start.")
+    return CHANGE_NICKNAME
+
+async def change_nickname_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    new_nickname = update.message.text
+    update_user_nickname_in_db(user_id, new_nickname)
+    await update.message.reply_text(f"Твой ник успешно изменен на: <b>{new_nickname}</b>", parse_mode='HTML')
+    # Показываем обновленный личный кабинет
+    db_user = get_user_from_db(user_id)
+    await show_main_menu_for_approved_user(update, context, db_user)
+    return ConversationHandler.END
+
+# --- Функции для изменения описания ---
+async def change_description_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    db_user = get_user_from_db(user_id)
+
+    if not db_user or db_user['status'] != 'approved':
+        await context.bot.send_message(chat_id=user_id, text="Эта функция доступна только одобренным участникам команды.")
+        return ConversationHandler.END
+
+    await context.bot.send_message(chat_id=user_id, text="Напиши новое описание для своего профиля. (Максимум 255 символов). Чтобы отменить, нажми /start.")
+    return CHANGE_DESCRIPTION
+
+async def change_description_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    new_description = update.message.text
+    if len(new_description) > 255:
+        await update.message.reply_text("Описание слишком длинное. Пожалуйста, введи не более 255 символов.")
+        return CHANGE_DESCRIPTION # Остаемся в этом состоянии, ждем новый ввод
+
+    update_user_description_in_db(user_id, new_description)
+    await update.message.reply_text("Твое описание успешно обновлено!")
+    # Показываем обновленный личный кабинет
+    db_user = get_user_from_db(user_id)
+    await show_main_menu_for_approved_user(update, context, db_user)
+    return ConversationHandler.END
+
+# --- Общие fallbacks для ConversationHandler ---
+async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отменяет текущий разговор и возвращает в главное меню."""
+    user_id = update.effective_user.id
+    db_user = get_user_from_db(user_id)
+    if db_user and db_user['status'] == 'approved':
+        await show_main_menu_for_approved_user(update, context, db_user)
+    else:
+        await start_command(update, context) # Вернуть на стартовое сообщение
+    return ConversationHandler.END
+
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Логирует все ошибки, вызванные обновлениями."""
+    logger.error(f"Update '{update}' caused error '{context.error}'", exc_info=context.error)
+    # Отправляем сообщение админу об ошибке
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=f"Произошла ошибка в боте!\n\n"
+                     f"Update: <code>{update}</code>\n"
+                     f"Error: <code>{context.error}</code>",
+                parse_mode='HTML'
+            )
+        except Exception as e:
+            logger.error(f"Не удалось отправить сообщение админу {admin_id} об ошибке: {e}")
+
+def main():
+    """Главная функция для запуска бота."""
+    init_db() # Инициализируем базу данных при старте бота
+
+    application = Application.builder().token(TOKEN).build()
+
+    # --- ConversationHandler для подачи заявки ---
+    apply_conv_handler = ConversationHandler(
+        entry_points=[CallbackQueryHandler(apply_start, pattern="^apply_start$")],
+        states={          ASK_Q1: [MessageHandler(filters.TEXT & ~filters.COMMAND, ask_q2)],
+            ASK_Q2: [MessageHandler(filters.TEXT & ~filters.COMMAND, confirm_application_step)],
+            CONFIRM_APPLICATION: [
+                CallbackQueryHandler(send_application, pattern="^send_application$"),
+                CallbackQueryHandler(cancel_application, pattern="^cancel_application$")
+            ]
+        },
+        fallbacks=[CommandHandler("start", cancel_conversation)], # При нажатии /start во время заявки - отменить заявку
+    )
+    application.add_handler(apply_conv_handler)
+
+    # --- ConversationHandler для изменения ника ---
+    nickname_conv_handler = ConversationHandler(
+        entry_points=[CallbackQueryHandler(change_nickname_start, pattern="^change_nickname$")],
+        states={
+            CHANGE_NICKNAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, change_nickname_receive)]
+        },
+        fallbacks=[CommandHandler("start", cancel_conversation)], # При нажатии /start во время изменения ника - отменить
+    )
+    application.add_handler(nickname_conv_handler)
+
+    # --- ConversationHandler для изменения описания ---
+    description_conv_handler = ConversationHandler(
+        entry_points=[CallbackQueryHandler(change_description_start, pattern="^change_description$")],
+        states={
+            CHANGE_DESCRIPTION: [MessageHandler(filters.TEXT & ~filters.COMMAND, change_description_receive)]
+        },
+        fallbacks=[CommandHandler("start", cancel_conversation)], # При нажатии /start во время изменения описания - отменить
+    )
+    application.add_handler(description_conv_handler)
+
+    # --- Основные обработчики ---
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CallbackQueryHandler(handle_admin_action, pattern="^(approve_app|reject_app)_\d+$"))
+
+    # Обработчик ошибок
+    application.add_error_handler(error_handler)
+
+    logger.info("Бот запущен. Ожидание обновлений...")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
